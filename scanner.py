@@ -1,0 +1,880 @@
+"""Core Solana token-safety scanner ported from RugScan (@Rugscan6868_Bot).
+
+Checks:
+- Base58 32-byte Solana mint validation
+- RugCheck API report (authorities, LP lock, top holders, creator balance, insider graph, risks)
+- DexScreener Solana pairs (liquidity, FDV/MCap, price, pair age, 24h txns skew, drawdown, bonding curve)
+- Direct on-chain mint account read via Helius RPC (fallback to public Solana RPCs) for Token-2022 traps:
+  permanentDelegate, transferHook, transferFeeConfig, defaultAccountState, pausable, nonTransferable,
+  mintCloseAuthority, scaledUiAmount, interestBearingConfig
+- Helius fallback (getTokenSupply + getTokenLargestAccounts) when RugCheck has no report
+- 60s TTL in-memory cache + non-blocking write-through to /workspace/shared-memory/
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import threading
+import time
+from typing import Any, Optional
+
+import httpx
+
+import memory_bridge
+from models import (
+    AuthoritiesInfo,
+    FlagLevel,
+    RiskFlag,
+    RiskLevel,
+    Token2022Trap,
+    TokenSafetyReport,
+)
+
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+MINT_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])")
+
+RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{}/report"
+DEXSCREENER_URL = "https://api.dexscreener.com/latest/dex/tokens/{}"
+JUP_VERIFIED_URL = "https://lite-api.jup.ag/tokens/v2/tag?query=verified"
+HELIUS_RPC_URL = "https://mainnet.helius-rpc.com/"
+PUBLIC_RPCS = (
+    "https://api.mainnet-beta.solana.com",
+    "https://solana-rpc.publicnode.com",
+)
+UA = {"User-Agent": "rugscan-api/1.0"}
+
+SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+_NULLISH = (None, "", "11111111111111111111111111111111")
+
+EXT_LABEL = {
+    "transferFeeConfig": "transfer fee",
+    "permanentDelegate": "permanent delegate",
+    "transferHook": "transfer hook",
+    "defaultAccountState": "default account state",
+    "pausableConfig": "pausable",
+    "pausable": "pausable",
+    "nonTransferable": "non-transferable",
+    "mintCloseAuthority": "mint close authority",
+    "confidentialTransferMint": "confidential transfers",
+    "confidentialTransferFeeConfig": "confidential transfer fee",
+    "interestBearingConfig": "interest-bearing",
+    "scaledUiAmountConfig": "scaled UI amount",
+    "scaledUiAmount": "scaled UI amount",
+    "immutableOwner": "immutable owner",
+    "memoTransfer": "required memo",
+}
+
+MAJORS = {
+    "So11111111111111111111111111111111111111112": "Wrapped SOL (native)",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC (Circle)",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USDT (Tether)",
+    "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So": "Marinade staked SOL",
+    "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1": "BlazeStake staked SOL",
+    "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN": "Jupiter",
+    "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263": "Bonk",
+    "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm": "dogwifhat",
+    "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL": "Jito",
+    "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3": "Pyth",
+    "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R": "Raydium",
+    "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE": "Orca",
+    "rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof": "Render",
+    "85VBFQZC9TZkfaptBWjvUw7YbZjy52A6mjtPGjstQAmQ": "Wormhole",
+}
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+JUP_CACHE_PATH = os.path.join(HERE, "data", "jup_verified_ids.json")
+JUP_CACHE_TTL = 24 * 3600
+
+CACHE_TTL = 60
+_report_cache: dict[str, tuple[float, TokenSafetyReport]] = {}
+_cache_lock = threading.Lock()
+
+_jup_ids: Optional[dict[str, list[Any]]] = None
+_jup_lock = threading.Lock()
+_jup_refreshing = False
+
+
+def is_valid_mint(s: str) -> bool:
+    if not s or not isinstance(s, str) or not (32 <= len(s) <= 44) or any(c not in B58 for c in s):
+        return False
+    n = 0
+    for c in s:
+        n = n * 58 + B58.index(c)
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    raw = b"\x00" * (len(s) - len(s.lstrip("1"))) + raw
+    return len(raw) == 32
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _report_cache.clear()
+
+
+def _load_jup_disk() -> tuple[Optional[dict[str, list[Any]]], float]:
+    try:
+        with open(JUP_CACHE_PATH, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if "info" not in d:
+            return None, 0.0
+        return d["info"], float(d.get("ts") or 0.0)
+    except Exception:
+        return None, 0.0
+
+
+def _refresh_jup() -> None:
+    global _jup_ids, _jup_refreshing
+    try:
+        with httpx.Client(timeout=30, headers=UA) as c:
+            r = c.get(JUP_VERIFIED_URL)
+            r.raise_for_status()
+            info: dict[str, list[Any]] = {}
+            for t in r.json():
+                tid = t.get("id")
+                if not tid:
+                    continue
+                fp = (t.get("firstPool") or {}).get("createdAt")
+                try:
+                    ep = datetime.datetime.fromisoformat(fp.replace("Z", "+00:00")).timestamp() if fp else None
+                except Exception:
+                    ep = None
+                info[tid] = [t.get("liquidity") or 0, t.get("holderCount") or 0, ep]
+            if len(info) > 500:
+                os.makedirs(os.path.dirname(JUP_CACHE_PATH), exist_ok=True)
+                with open(JUP_CACHE_PATH, "w", encoding="utf-8") as f:
+                    json.dump({"ts": time.time(), "info": info}, f)
+                with _jup_lock:
+                    _jup_ids = info
+    except Exception:
+        pass
+    finally:
+        _jup_refreshing = False
+
+
+def _jup_info(mint: str) -> Optional[tuple[float, int, Optional[float]]]:
+    global _jup_ids, _jup_refreshing
+    with _jup_lock:
+        if _jup_ids is None:
+            info, ts = _load_jup_disk()
+            if info:
+                _jup_ids = info
+            if (not info or time.time() - ts > JUP_CACHE_TTL) and not _jup_refreshing:
+                _jup_refreshing = True
+                threading.Thread(target=_refresh_jup, daemon=True).start()
+        rec = (_jup_ids or {}).get(mint)
+    if not rec:
+        return None
+    age_days = (time.time() - rec[2]) / 86400.0 if rec[2] else None
+    return float(rec[0] or 0), int(rec[1] or 0), age_days
+
+
+def _in_jup_verified(mint: str) -> bool:
+    return _jup_info(mint) is not None
+
+
+def _http_get_json(url: str, tries: int = 3, timeout: float = 15.0) -> Optional[dict[str, Any]]:
+    last_err = "request failed"
+    with httpx.Client(timeout=timeout, headers=UA) as client:
+        for i in range(tries):
+            try:
+                r = client.get(url)
+                if r.status_code == 429:
+                    time.sleep(1.2 * (i + 1))
+                    last_err = "rate limited (429)"
+                    continue
+                if r.status_code == 404:
+                    return None
+                r.raise_for_status()
+                return r.json()
+            except Exception as e:
+                last_err = e.__class__.__name__
+                time.sleep(0.5 + i)
+    raise RuntimeError(last_err)
+
+
+def _helius_rpc(method: str, params: list[Any], timeout: float = 12.0) -> Any:
+    key = os.environ.get("HELIUS_API_KEY")
+    if not key:
+        return None
+    try:
+        with httpx.Client(timeout=timeout, headers=UA) as client:
+            r = client.post(
+                HELIUS_RPC_URL,
+                params={"api-key": key},
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            )
+            if r.status_code != 200:
+                return None
+            return r.json().get("result")
+    except Exception:
+        return None
+
+
+def _mint_account(mint: str) -> Optional[dict[str, Any]]:
+    info = _helius_rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+    if info and info.get("value"):
+        return info["value"]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo", "params": [mint, {"encoding": "jsonParsed"}]}
+    with httpx.Client(timeout=10.0, headers=UA) as client:
+        for url in PUBLIC_RPCS:
+            try:
+                r = client.post(url, json=body)
+                res = r.json().get("result")
+                if res is not None:
+                    return res.get("value")
+            except Exception:
+                continue
+    return None
+
+
+def fetch_token_program_info(mint: str) -> Optional[dict[str, Any]]:
+    v = _mint_account(mint)
+    if not v:
+        return None
+    d = v.get("data")
+    owner = v.get("owner")
+    parsed = (d.get("parsed") if isinstance(d, dict) else None) or {}
+    if owner == TOKEN_2022_PROGRAM or (isinstance(d, dict) and d.get("program") == "spl-token-2022"):
+        prog = "spl-token-2022"
+    elif owner == SPL_TOKEN_PROGRAM or (isinstance(d, dict) and d.get("program") == "spl-token"):
+        prog = "spl-token"
+    else:
+        prog = "other"
+    info = parsed.get("info") or {}
+    exts = [{"name": e.get("extension"), "state": e.get("state") or {}} for e in (info.get("extensions") or [])]
+    return {
+        "program": prog,
+        "exts": exts,
+        "info": {k: v2 for k, v2 in info.items() if k != "extensions"},
+    }
+
+
+def fetch_helius_basic(mint: str) -> Optional[dict[str, Any]]:
+    info = _helius_rpc("getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+    if not info or not info.get("value"):
+        return None
+    d = info["value"].get("data")
+    parsed = (d.get("parsed") if isinstance(d, dict) else None) or {}
+    if parsed.get("type") != "mint":
+        return None
+    p = parsed.get("info") or {}
+    supply = _helius_rpc("getTokenSupply", [mint])
+    large = _helius_rpc("getTokenLargestAccounts", [mint])
+    tops: list[dict[str, Any]] = []
+    try:
+        total = float(supply["value"]["uiAmount"])
+        for a in (large.get("value") or [])[:10]:
+            tops.append({
+                "pct": 100.0 * float(a.get("uiAmount") or 0) / total if total else 0.0,
+                "address": a.get("address"),
+            })
+    except Exception:
+        pass
+    return {
+        "mintAuthority": p.get("mintAuthority"),
+        "freezeAuthority": p.get("freezeAuthority"),
+        "topHolders": tops,
+    }
+
+
+def _has(x: Any) -> bool:
+    return x not in _NULLISH
+
+
+def analyze_token_2022_extensions(
+    t22: Optional[dict[str, Any]],
+    established: bool = False,
+    is_major: bool = False,
+    rc: Optional[dict[str, Any]] = None,
+) -> tuple[list[RiskFlag], list[Token2022Trap], str]:
+    flags: list[RiskFlag] = []
+    traps: list[Token2022Trap] = []
+    if not t22:
+        return flags, traps, "unknown"
+
+    prog = str(t22.get("program") or "unknown")
+    if prog == "spl-token":
+        return flags, traps, prog
+    if prog != "spl-token-2022":
+        flags.append(RiskFlag(
+            level="MED",
+            category="token_2022",
+            message="Mint is owned by a non-standard token program - behavior cannot be verified automatically",
+        ))
+        return flags, traps, prog
+
+    exts = t22.get("exts") or []
+
+    def lvl(base: FlagLevel) -> FlagLevel:
+        if is_major:
+            return "INFO"
+        if established and base == "HIGH":
+            return "MED"
+        if established and base == "MED":
+            return "INFO"
+        return base
+
+    tail = " (common for issuer-run tokens like stablecoins; verify the issuer)" if (established or is_major) else ""
+    seen: set[str] = set()
+
+    for e in exts:
+        name = str(e.get("name") or "")
+        st = e.get("state") or {}
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        label = EXT_LABEL.get(name, name)
+
+        if name == "permanentDelegate":
+            if _has(st.get("delegate")):
+                sev = lvl("HIGH")
+                msg = (
+                    "Permanent delegate set - a designated wallet can move or burn any holder's tokens at any time"
+                    + tail
+                )
+                flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+                traps.append(Token2022Trap(extension=name, label=label, severity=sev, details=msg))
+
+        elif name == "transferHook":
+            prog_id = st.get("programId")
+            if _has(prog_id):
+                sev = lvl("HIGH")
+                msg = (
+                    "Transfer hook active - custom program code runs on every transfer and may restrict or block selling"
+                    + tail
+                )
+                flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+                traps.append(Token2022Trap(extension=name, label=label, severity=sev, details=msg))
+            elif _has(st.get("authority")):
+                sev = lvl("MED")
+                msg = (
+                    "Transfer hook extension present with no program attached yet, but its authority can attach one later"
+                    + tail
+                )
+                flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+                traps.append(Token2022Trap(extension=name, label=label, severity=sev, details=msg))
+
+        elif name == "transferFeeConfig":
+            fee = st.get("newerTransferFee") or {}
+            bps = int(fee.get("transferFeeBasisPoints") or 0)
+            rc_fee = ((rc or {}).get("transferFee") or {}).get("pct") or 0
+            if bps:
+                sev = lvl("HIGH" if bps >= 1000 else "MED")
+                msg = f"Transfer fee {bps / 100.0:.2f}% on every transfer"
+                if not rc_fee:
+                    flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+                traps.append(Token2022Trap(extension=name, label=f"{label} {bps / 100.0:.2f}%", severity=sev, details=msg))
+            if _has(st.get("transferFeeConfigAuthority")):
+                sev_auth = lvl("MED")
+                msg_auth = (
+                    "Transfer fee can be changed - the fee config authority is still set and may raise the fee later"
+                    + tail
+                )
+                flags.append(RiskFlag(level=sev_auth, category="token_2022", message=msg_auth))
+                if not bps:
+                    traps.append(Token2022Trap(extension=name, label=label, severity=sev_auth, details=msg_auth))
+
+        elif name == "defaultAccountState":
+            if str(st.get("accountState")).lower() == "frozen":
+                sev = lvl("HIGH")
+                msg = (
+                    "Default account state is FROZEN - new holders' token accounts start frozen and need unfreezing"
+                    + tail
+                )
+                flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+                traps.append(Token2022Trap(extension=name, label=f"{label} = frozen", severity=sev, details=msg))
+
+        elif name in ("pausableConfig", "pausable"):
+            paused = bool(st.get("paused"))
+            sev = lvl("HIGH" if (paused or _has(st.get("authority"))) else "MED")
+            msg = (
+                "Token transfers are currently PAUSED"
+                if paused
+                else "Pausable - an authority can pause all transfers, mints and burns"
+            ) + tail
+            flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+            traps.append(Token2022Trap(extension=name, label=label, severity=sev, details=msg))
+
+        elif name == "nonTransferable":
+            sev = lvl("HIGH")
+            msg = "Non-transferable - tokens cannot be moved or sold once received"
+            flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+            traps.append(Token2022Trap(extension=name, label=label, severity=sev, details=msg))
+
+        elif name in ("scaledUiAmountConfig", "scaledUiAmount"):
+            sev = lvl("MED")
+            msg = (
+                "Scaled UI amount - an authority can change the multiplier wallets use to display balances/prices"
+                + tail
+            )
+            flags.append(RiskFlag(level=sev, category="token_2022", message=msg))
+            traps.append(Token2022Trap(extension=name, label=label, severity=sev, details=msg))
+
+        elif name == "mintCloseAuthority":
+            if _has(st.get("closeAuthority")) and not established:
+                flags.append(RiskFlag(
+                    level="INFO",
+                    category="token_2022",
+                    message="Mint close authority is set (mint can only be closed when supply is zero)",
+                ))
+
+        elif name == "interestBearingConfig":
+            flags.append(RiskFlag(
+                level="INFO",
+                category="token_2022",
+                message="Interest-bearing display: shown balances may grow by an authority-controlled rate",
+            ))
+
+    return flags, traps, prog
+
+
+def _money(x: Optional[float]) -> str:
+    if x is None:
+        return "n/a"
+    v = float(x)
+    for lim, s in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if abs(v) >= lim:
+            return f"${v / lim:.2f}{s}"
+    return f"${v:.2f}"
+
+
+def compute_risk_score(
+    flags: list[RiskFlag],
+    traps: list[Token2022Trap],
+    has_data: bool,
+    data_gap: bool,
+    established: bool,
+) -> tuple[int, RiskLevel]:
+    if not has_data:
+        return 50, "UNKNOWN"
+
+    high_count = sum(1 for f in flags if f.level == "HIGH")
+    med_count = sum(1 for f in flags if f.level == "MED")
+    high_traps = sum(1 for t in traps if t.severity == "HIGH")
+
+    if high_count > 0:
+        score = min(100, 65 + (high_count - 1) * 10 + med_count * 4 + high_traps * 5)
+        return score, "HIGH"
+    if med_count > 0 or data_gap:
+        score = min(64, 30 + max(med_count, 1) * 10)
+        return score, "MEDIUM"
+
+    base = 5 if established else 12
+    info_count = sum(1 for f in flags if f.level == "INFO")
+    score = min(25, base + info_count * 3)
+    return score, "LOW"
+
+
+def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyReport:
+    """Pure analysis function (deterministic, unit-testable without network)."""
+    mint = data["mint"]
+    rc = data.get("rc")
+    pairs = data.get("pairs") or []
+    hel = data.get("helius")
+    t22 = data.get("t22")
+    errors = data.get("errors") or []
+    sources: list[str] = list(data.get("sources") or [])
+
+    flags: list[RiskFlag] = []
+    pair = pairs[0] if pairs else None
+
+    name: Optional[str] = None
+    sym: Optional[str] = None
+    if rc and rc.get("tokenMeta"):
+        name = rc["tokenMeta"].get("name")
+        sym = rc["tokenMeta"].get("symbol")
+    if pair and not name:
+        name = (pair.get("baseToken") or {}).get("name")
+        sym = (pair.get("baseToken") or {}).get("symbol")
+    name_clean = (name or "Unknown").strip()[:40]
+    sym_clean = (sym or "?").strip()[:16]
+
+    liq: Optional[float] = None
+    mcap: Optional[float] = None
+    price_usd: Optional[float] = None
+    age_sec: Optional[float] = None
+
+    if pair:
+        liq = float(sum(((p.get("liquidity") or {}).get("usd") or 0) for p in pairs))
+        raw_mcap = pair.get("marketCap") or pair.get("fdv")
+        mcap = float(raw_mcap) if raw_mcap is not None else None
+        try:
+            price_usd = float(pair["priceUsd"]) if pair.get("priceUsd") is not None else None
+        except Exception:
+            price_usd = None
+        created = [p.get("pairCreatedAt") for p in pairs if p.get("pairCreatedAt")]
+        if created:
+            age_sec = max(0.0, time.time() - min(created) / 1000.0)
+    elif rc and rc.get("totalMarketLiquidity") is not None:
+        liq = float(rc["totalMarketLiquidity"])
+
+    # Whitelist / established check
+    is_major = mint in MAJORS
+    established = is_major
+    if rc and not is_major:
+        v = rc.get("verification") or {}
+        listed = bool(v.get("jup_strict")) or _in_jup_verified(mint)
+        ji = _jup_info(mint)
+        liq_eff = max(liq or 0.0, (ji[0] if ji else 0.0))
+        age_eff = max(age_sec or 0.0, (ji[2] * 86400.0 if ji and ji[2] else 0.0))
+        established = listed and liq_eff > 250_000 and age_eff > 90 * 86400
+
+    # Authorities
+    if rc:
+        ma = rc.get("mintAuthority")
+        fa = rc.get("freezeAuthority")
+    elif hel:
+        ma = hel.get("mintAuthority")
+        fa = hel.get("freezeAuthority")
+    elif t22 and isinstance(t22.get("info"), dict):
+        ma = t22["info"].get("mintAuthority")
+        fa = t22["info"].get("freezeAuthority")
+    else:
+        ma = "?"
+        fa = "?"
+
+    def check_auth(label: str, val: Any, why: str) -> tuple[Optional[str], Optional[bool]]:
+        if val == "?":
+            flags.append(RiskFlag(level="MED", category="authority", message=f"{label} status could not be verified"))
+            return None, None
+        if _has(val):
+            if is_major:
+                flags.append(RiskFlag(
+                    level="INFO",
+                    category="authority",
+                    message=f"{label} is held by the issuer of a major token",
+                ))
+            elif established:
+                flags.append(RiskFlag(
+                    level="MED",
+                    category="authority",
+                    message=f"{label} is active on an established token - controller can {why}; verify issuer",
+                ))
+            else:
+                flags.append(RiskFlag(
+                    level="HIGH",
+                    category="authority",
+                    message=f"{label} still active - dev can {why}",
+                ))
+            return str(val), False
+        return None, True
+
+    ma_addr, ma_revoked = check_auth("Mint authority", ma, "print unlimited supply")
+    fa_addr, fa_revoked = check_auth("Freeze authority", fa, "freeze your tokens")
+
+    if rc:
+        tf = (rc.get("transferFee") or {}).get("pct") or 0
+        if tf and tf > 0:
+            flags.append(RiskFlag(
+                level="HIGH" if tf >= 10 else "MED",
+                category="token_2022",
+                message=f"Transfer fee {tf:.1f}% on every transfer",
+            ))
+        if rc.get("rugged"):
+            flags.append(RiskFlag(
+                level="HIGH",
+                category="rugcheck",
+                message="RugCheck marks this token as RUGGED",
+            ))
+
+    # Token-2022 extensions
+    ext_flags, traps, token_program = analyze_token_2022_extensions(
+        t22, established=established, is_major=is_major, rc=rc
+    )
+    flags.extend(ext_flags)
+
+    # LP lock
+    lp_locked_pct: Optional[float] = None
+    if rc and rc.get("markets"):
+        tot = 0.0
+        lk = 0.0
+        conc = 0.0
+        lpsup = False
+        for m in rc["markets"]:
+            lp = m.get("lp") or {}
+            usd = float((lp.get("quoteUSD") or 0) + (lp.get("baseUSD") or 0))
+            if m.get("mintLP") and m["mintLP"] != "11111111111111111111111111111111":
+                lpsup = True
+                tot += usd
+                lk += usd * float(lp.get("lpLockedPct") or 0) / 100.0
+            else:
+                conc += usd
+        if lpsup and tot > 0:
+            lp_locked_pct = round(100.0 * lk / tot, 2)
+            if lp_locked_pct < 20 and not established and tot > 0.3 * (tot + conc):
+                flags.append(RiskFlag(
+                    level="MED" if lp_locked_pct >= 5 else "HIGH",
+                    category="liquidity",
+                    message=f"Only {lp_locked_pct:.0f}% of LP is locked/burned - liquidity can be pulled",
+                ))
+        elif conc > 0:
+            flags.append(RiskFlag(
+                level="INFO",
+                category="liquidity",
+                message="Concentrated-liquidity pools: LP lock cannot be verified",
+            ))
+
+    # Holders
+    tops_raw: list[dict[str, Any]] = []
+    if rc and rc.get("topHolders"):
+        known = set((rc.get("knownAccounts") or {}).keys())
+        pool_accts: set[str] = set()
+        for m in rc.get("markets") or []:
+            for k in ("liquidityA", "liquidityB", "pubkey"):
+                if m.get(k):
+                    pool_accts.add(m[k])
+        for h in rc["topHolders"]:
+            if (
+                h.get("address") in known
+                or h.get("owner") in known
+                or h.get("address") in pool_accts
+                or h.get("owner") in pool_accts
+            ):
+                continue
+            tops_raw.append(h)
+    elif hel and hel.get("topHolders"):
+        tops_raw = hel["topHolders"]
+
+    top1_pct: Optional[float] = None
+    top10_pct: Optional[float] = None
+    if tops_raw:
+        top1_pct = round(float(tops_raw[0]["pct"]), 2)
+        top10_pct = round(sum(float(h["pct"]) for h in tops_raw[:10]), 2)
+        if established:
+            if top10_pct > 40:
+                flags.append(RiskFlag(
+                    level="INFO",
+                    category="holders",
+                    message=f"Concentrated holders (top 10 = {top10_pct:.0f}%) on established token",
+                ))
+        else:
+            if top1_pct > 30:
+                flags.append(RiskFlag(level="HIGH", category="holders", message=f"Top holder owns {top1_pct:.0f}% of supply"))
+            elif top1_pct > 15:
+                flags.append(RiskFlag(level="MED", category="holders", message=f"Top holder owns {top1_pct:.0f}% of supply"))
+            if top10_pct > 60:
+                flags.append(RiskFlag(level="HIGH", category="holders", message=f"Top 10 holders own {top10_pct:.0f}% of supply"))
+            elif top10_pct > 40:
+                flags.append(RiskFlag(level="MED", category="holders", message=f"Top 10 holders own {top10_pct:.0f}% of supply"))
+    else:
+        flags.append(RiskFlag(
+            level="INFO" if established else "MED",
+            category="holders",
+            message="Holder distribution unavailable",
+        ))
+
+    if rc:
+        if rc.get("totalHolders") and rc["totalHolders"] < 50 and not established:
+            flags.append(RiskFlag(level="MED", category="holders", message=f"Only {rc['totalHolders']} holders"))
+        cb = rc.get("creatorBalance") or 0
+        sup = (rc.get("token") or {}).get("supply") or 0
+        if rc.get("creator") and sup:
+            cpct = 100.0 * cb / sup
+            if cpct > 20:
+                flags.append(RiskFlag(level="HIGH", category="holders", message=f"Creator wallet still holds {cpct:.0f}% of supply"))
+            elif cpct > 5:
+                flags.append(RiskFlag(level="MED", category="holders", message=f"Creator wallet holds {cpct:.1f}% of supply"))
+        ins = rc.get("graphInsidersDetected") or 0
+        if ins and not established:
+            young = age_sec is None or age_sec < 7 * 86400
+            flags.append(RiskFlag(
+                level="HIGH" if (ins >= 20 and young) else "MED",
+                category="holders",
+                message=f"{ins} insider-linked wallets detected" + ("" if young else " (token is 7+ days old)"),
+            ))
+        for r in rc.get("risks") or []:
+            lvl_r = (r.get("level") or "").lower()
+            nm = r.get("name") or "risk"
+            val = f"({r['value']})" if r.get("value") else ""
+            txt = f"{nm} {val}".strip()
+            nm_l = nm.lower()
+            if nm_l.startswith("mutable"):
+                flags.append(RiskFlag(level="INFO", category="rugcheck", message="Metadata is mutable (owner can change name/image)"))
+            elif "authority still enabled" in nm_l or "ownership" in nm_l:
+                continue
+            elif "liquidity" in nm_l and "low" in nm_l:
+                continue
+            elif nm_l == "single holder ownership" or "top 10" in nm_l or "holder" in nm_l:
+                continue
+            elif lvl_r == "danger":
+                flags.append(RiskFlag(level="MED" if established else "HIGH", category="rugcheck", message=f"RugCheck: {txt}"))
+            elif lvl_r == "warn":
+                flags.append(RiskFlag(level="MED", category="rugcheck", message=f"RugCheck: {txt}"))
+            else:
+                flags.append(RiskFlag(level="INFO", category="rugcheck", message=f"RugCheck: {txt}"))
+
+    # Market checks
+    if pair:
+        b24 = sum((((p.get("txns") or {}).get("h24") or {}).get("buys") or 0) for p in pairs)
+        s24 = sum((((p.get("txns") or {}).get("h24") or {}).get("sells") or 0) for p in pairs)
+        if pair.get("dexId") == "pumpfun" and len(pairs) == 1:
+            flags.append(RiskFlag(
+                level="HIGH",
+                category="market",
+                message="Still on the pump.fun bonding curve (not migrated): no real DEX LP yet",
+            ))
+        elif not established and liq is not None:
+            if liq < 1000:
+                flags.append(RiskFlag(level="HIGH", category="liquidity", message=f"Liquidity is only {_money(liq)} - effectively untradeable"))
+            elif liq < 10000:
+                flags.append(RiskFlag(level="HIGH", category="liquidity", message=f"Very thin liquidity ({_money(liq)}) - easy to rug, hard to exit"))
+            elif liq < 50000:
+                flags.append(RiskFlag(level="MED", category="liquidity", message=f"Low liquidity ({_money(liq)})"))
+        if age_sec is not None and age_sec < 3600:
+            flags.append(RiskFlag(level="HIGH", category="market", message="Pair is under 1 hour old"))
+        elif age_sec is not None and age_sec < 86400:
+            flags.append(RiskFlag(level="MED", category="market", message="Pair is under 24 hours old"))
+        if b24 + s24 >= 100 and (s24 == 0 or b24 / max(s24, 1) > 8):
+            flags.append(RiskFlag(
+                level="HIGH",
+                category="market",
+                message=f"Buy/sell skew: {b24} buys vs {s24} sells in 24h - sells may be blocked or wash-traded",
+            ))
+        ch = pair.get("priceChange") or {}
+        if ch.get("h24") is not None and ch["h24"] <= -70:
+            flags.append(RiskFlag(level="HIGH", category="market", message=f"Price down {ch['h24']:.0f}% in 24h"))
+    else:
+        flags.append(RiskFlag(
+            level="INFO" if established else "MED",
+            category="market",
+            message="No DEX pair found on DexScreener - not trading yet or still on a launchpad bonding curve",
+        ))
+
+    # Deduplicate flags preserving order
+    dedup_flags: list[RiskFlag] = []
+    seen_msgs: set[tuple[str, str]] = set()
+    for f in flags:
+        key = (f.level, f.message)
+        if key not in seen_msgs:
+            seen_msgs.add(key)
+            dedup_flags.append(f)
+
+    has_data = bool(rc or hel or pair or t22)
+    data_gap = bool(errors) and not rc
+    risk_score, risk_level = compute_risk_score(
+        dedup_flags, traps, has_data=has_data, data_gap=data_gap, established=established
+    )
+
+    if risk_level == "UNKNOWN":
+        verdict = "UNKNOWN — no on-chain or market data found for this mint"
+    elif risk_level == "HIGH":
+        top_reasons = [f.message for f in dedup_flags if f.level == "HIGH"][:2]
+        verdict = "HIGH RISK — " + "; ".join(top_reasons)
+    elif risk_level == "MEDIUM":
+        top_reasons = [f.message for f in dedup_flags if f.level == "MED"][:2]
+        verdict = "MEDIUM RISK — " + ("; ".join(top_reasons) if top_reasons else "partial data gap")
+    else:
+        verdict = "LOW RISK — no listed red flags detected"
+
+    return TokenSafetyReport(
+        mint=mint,
+        symbol=sym_clean,
+        name=name_clean,
+        risk_score=risk_score,
+        risk_level=risk_level,
+        verdict=verdict,
+        flags=dedup_flags,
+        token_2022_traps=traps,
+        authorities=AuthoritiesInfo(
+            mint_authority=ma_addr,
+            mint_authority_revoked=ma_revoked,
+            freeze_authority=fa_addr,
+            freeze_authority_revoked=fa_revoked,
+            token_program=token_program,
+        ),
+        liquidity_usd=round(liq, 2) if liq is not None else None,
+        market_cap_usd=round(mcap, 2) if mcap is not None else None,
+        top_holders_pct=top10_pct,
+        top_holder_pct=top1_pct,
+        lp_locked_pct=lp_locked_pct,
+        price_usd=price_usd,
+        pair_age_seconds=round(age_sec, 1) if age_sec is not None else None,
+        established=established,
+        scanned_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        sources=sources,
+        cached=cached,
+    )
+
+
+def fetch_raw_token_data(mint: str) -> dict[str, Any]:
+    data: dict[str, Any] = {"mint": mint, "errors": [], "sources": []}
+    try:
+        rc = _http_get_json(RUGCHECK_URL.format(mint))
+        data["rc"] = rc
+        if rc is not None:
+            data["sources"].append("rugcheck")
+        else:
+            data["errors"].append("RugCheck has no report for this mint")
+    except Exception as e:
+        data["rc"] = None
+        data["errors"].append(f"RugCheck: {e}")
+
+    try:
+        dx = _http_get_json(DEXSCREENER_URL.format(mint)) or {}
+        pairs = [
+            p for p in (dx.get("pairs") or [])
+            if p.get("chainId") == "solana" and (p.get("baseToken") or {}).get("address") == mint
+        ]
+        pairs.sort(key=lambda p: ((p.get("liquidity") or {}).get("usd") or 0), reverse=True)
+        data["pairs"] = pairs
+        if pairs:
+            data["sources"].append("dexscreener")
+    except Exception as e:
+        data["pairs"] = []
+        data["errors"].append(f"DexScreener: {e}")
+
+    try:
+        t22 = fetch_token_program_info(mint)
+        data["t22"] = t22
+        if t22 is not None:
+            data["sources"].append("solana_rpc")
+    except Exception:
+        data["t22"] = None
+
+    if data["rc"] is None:
+        try:
+            hel = fetch_helius_basic(mint)
+            data["helius"] = hel
+            if hel is not None and "helius_rpc" not in data["sources"]:
+                data["sources"].append("helius_rpc")
+        except Exception:
+            data["helius"] = None
+
+    return data
+
+
+def scan_token(
+    mint: str,
+    *,
+    force_refresh: bool = False,
+    record_to_memory: bool = True,
+    memory_source: str = "rugscan-api",
+) -> TokenSafetyReport:
+    """Validate mint, fetch live data (with 60s TTL cache), analyze, and write-through to shared memory."""
+    mint = (mint or "").strip()
+    if not is_valid_mint(mint):
+        raise ValueError(f"Invalid Solana base58 mint address: {mint!r}")
+
+    now = time.time()
+    if not force_refresh:
+        with _cache_lock:
+            entry = _report_cache.get(mint)
+            if entry and (now - entry[0]) < CACHE_TTL:
+                return entry[1].model_copy(update={"cached": True})
+
+    raw = fetch_raw_token_data(mint)
+    report = analyze_raw_data(raw, cached=False)
+
+    with _cache_lock:
+        _report_cache[mint] = (now, report)
+        if len(_report_cache) > 500:
+            oldest = sorted(_report_cache, key=lambda k: _report_cache[k][0])[:100]
+            for k in oldest:
+                _report_cache.pop(k, None)
+
+    if record_to_memory:
+        memory_bridge.record_scan(report, source=memory_source)
+
+    return report

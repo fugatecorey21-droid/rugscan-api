@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: rugscan-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: HELIUS_API_KEY
+        sync: false
+      - key: RUGSCAN_API_KEYS
+        sync: false
+      - key: RUGSCAN_API_MEMORY_HOOK
+        value: "0"
