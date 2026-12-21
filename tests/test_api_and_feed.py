@@ -428,3 +428,131 @@ def test_pumpfun_worker_logs_high_risk_catches(tmp_path):
     row = json.loads(lines[0])
     assert row["mint"] == VALID_PUMP_MINT_1
     assert row["risk_level"] == "HIGH"
+
+
+# ---- Vercel / read-only serverless filesystem compatibility ----
+
+def _fake_discover_one(_n: int) -> list[dict[str, Any]]:
+    return [{"mint": VALID_PUMP_MINT_1, "discovery_source": "test", "tx_type": "CREATE"}]
+
+
+def _fake_scan_clean(mint: str, **_kwargs: Any) -> TokenSafetyReport:
+    return scanner.analyze_raw_data(_make_clean_raw(mint))
+
+
+def test_pumpfun_state_path_resolution(monkeypatch, tmp_path):
+    monkeypatch.delenv("RUGSCAN_PUMPFUN_STATE_FILE", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    # Explicit non-default path always wins
+    explicit = str(tmp_path / "explicit.json")
+    assert pumpfun_feed.resolve_state_path(explicit) == explicit
+    # Env override wins over defaults
+    override = str(tmp_path / "override.json")
+    monkeypatch.setenv("RUGSCAN_PUMPFUN_STATE_FILE", override)
+    assert pumpfun_feed.resolve_state_path() == override
+    monkeypatch.delenv("RUGSCAN_PUMPFUN_STATE_FILE", raising=False)
+    # On Vercel, default goes to /tmp
+    monkeypatch.setenv("VERCEL", "1")
+    assert pumpfun_feed.resolve_state_path() == pumpfun_feed.TMP_STATE_PATH
+    monkeypatch.delenv("VERCEL", raising=False)
+    # Writable local default stays data/pumpfun_seen.json
+    writable_default = str(tmp_path / "data" / "pumpfun_seen.json")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(pumpfun_feed, "DEFAULT_STATE_PATH", writable_default)
+    assert pumpfun_feed.resolve_state_path(writable_default) == writable_default
+
+
+def test_pumpfun_feed_handles_readonly_state_path(monkeypatch, tmp_path):
+    monkeypatch.delenv("RUGSCAN_PUMPFUN_STATE_FILE", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    pumpfun_feed._memory_states.clear()
+    pumpfun_feed._state_redirects.clear()
+
+    ro_dir = tmp_path / "readonly_data"
+    ro_dir.mkdir()
+    state_file = str(ro_dir / "pumpfun_seen.json")
+    tmp_fallback = str(tmp_path / "tmp_fallback.json")
+    monkeypatch.setattr(pumpfun_feed, "TMP_STATE_PATH", tmp_fallback)
+    ro_dir.chmod(0o555)
+    try:
+        if os.access(str(ro_dir), os.W_OK):
+            pytest.skip("read-only directory not enforced for this user")
+
+        # Default path unwritable -> resolves to /tmp fallback
+        monkeypatch.setattr(pumpfun_feed, "DEFAULT_STATE_PATH", state_file)
+        assert pumpfun_feed.resolve_state_path() == tmp_fallback
+
+        # Explicit unwritable path must not raise; state falls back to /tmp
+        r1 = pumpfun_feed.refresh_pumpfun_feed(
+            limit=5, state_path=state_file, discover_fn=_fake_discover_one,
+            scan_fn=_fake_scan_clean, record_to_memory=False,
+        )
+        assert r1.refreshed is True
+        assert r1.newly_scanned == 1
+        assert os.path.isfile(tmp_fallback)
+        assert not os.path.exists(state_file)
+
+        # Dedup still works on the next refresh via the fallback file
+        r2 = pumpfun_feed.refresh_pumpfun_feed(
+            limit=5, state_path=state_file, discover_fn=_fake_discover_one,
+            scan_fn=_fake_scan_clean, record_to_memory=False,
+        )
+        assert r2.newly_scanned == 0
+        assert r2.count == 1
+
+        cached = pumpfun_feed.get_recent_pumpfun_items(limit=5, refresh=False, state_path=state_file)
+        assert cached.count == 1
+
+        # Even if /tmp is unwritable too, never raise; in-memory fallback keeps dedup working
+        pumpfun_feed._memory_states.clear()
+        pumpfun_feed._state_redirects.clear()
+        os.remove(tmp_fallback)
+        monkeypatch.setattr(pumpfun_feed, "TMP_STATE_PATH", str(ro_dir / "also_readonly.json"))
+        r3 = pumpfun_feed.refresh_pumpfun_feed(
+            limit=5, state_path=state_file, discover_fn=_fake_discover_one,
+            scan_fn=_fake_scan_clean, record_to_memory=False,
+        )
+        assert r3.newly_scanned == 1
+        r4 = pumpfun_feed.refresh_pumpfun_feed(
+            limit=5, state_path=state_file, discover_fn=_fake_discover_one,
+            scan_fn=_fake_scan_clean, record_to_memory=False,
+        )
+        assert r4.newly_scanned == 0
+        assert r4.count == 1
+        assert pumpfun_feed._save_state({"seen_mints": [], "recent_items": []}, state_file) is False
+    finally:
+        ro_dir.chmod(0o755)
+        pumpfun_feed._memory_states.clear()
+        pumpfun_feed._state_redirects.clear()
+
+
+def test_pumpfun_recent_refresh_endpoint_on_vercel_readonly(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUGSCAN_API_KEYS_FILE", str(tmp_path / "nonexistent.json"))
+    monkeypatch.setenv("RUGSCAN_API_KEYS", "vercel-test:partner:rgs_vercel_test_key_000")
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("RUGSCAN_PUMPFUN_STATE_FILE", raising=False)
+    tmp_state = str(tmp_path / "vercel_tmp_state.json")
+    monkeypatch.setattr(pumpfun_feed, "TMP_STATE_PATH", tmp_state)
+    monkeypatch.setattr(pumpfun_feed, "discover_pumpfun_mints", _fake_discover_one)
+    monkeypatch.setattr(pumpfun_feed.scanner, "scan_token", _fake_scan_clean)
+
+    # Simulate the project directory being read-only by pointing data/ at an unwritable dir
+    ro_dir = tmp_path / "ro"
+    ro_dir.mkdir()
+    ro_dir.chmod(0o555)
+    monkeypatch.setattr(pumpfun_feed, "DEFAULT_STATE_PATH", str(ro_dir / "pumpfun_seen.json"))
+    try:
+        client = TestClient(api_app.app)
+        res = client.get(
+            "/v1/pumpfun/recent?limit=3&refresh=true",
+            headers={"X-API-Key": "rgs_vercel_test_key_000"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["refreshed"] is True
+        assert body["count"] == 1
+        assert os.path.isfile(tmp_state)
+    finally:
+        ro_dir.chmod(0o755)
+        pumpfun_feed._memory_states.clear()
+        pumpfun_feed._state_redirects.clear()

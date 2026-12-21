@@ -40,16 +40,63 @@ IGNORED_MINTS = {
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_STATE_PATH = os.path.join(HERE, "data", "pumpfun_seen.json")
+TMP_STATE_PATH = os.path.join("/tmp", "rugscan_pumpfun_seen.json")
+# Original default captured at import, so default function arguments stay recognizable
+# even if DEFAULT_STATE_PATH is reassigned later.
+_IMPORT_DEFAULT_STATE_PATH = DEFAULT_STATE_PATH
+STATE_FILE_ENV = "RUGSCAN_PUMPFUN_STATE_FILE"
 MAX_RECENT_ITEMS = 200
 MAX_SEEN_MINTS = 5000
 
 _state_lock = threading.Lock()
 
+# In-process fallback used when no state file can be written (e.g. read-only serverless FS).
+_memory_states: dict[str, dict[str, Any]] = {}
+# Maps a requested state path -> the path it was actually persisted to (e.g. /tmp fallback).
+_state_redirects: dict[str, str] = {}
 
-def _load_state(state_path: str = DEFAULT_STATE_PATH) -> dict[str, Any]:
+
+def _empty_state() -> dict[str, Any]:
+    return {"seen_mints": [], "recent_items": []}
+
+
+def _dir_writable(directory: str) -> bool:
+    """True if directory exists and is writable, or its nearest existing parent is writable."""
     try:
-        if os.path.isfile(state_path):
-            with open(state_path, "r", encoding="utf-8") as f:
+        d = os.path.abspath(directory or ".")
+        while d and not os.path.exists(d):
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+        return os.path.isdir(d) and os.access(d, os.W_OK)
+    except Exception:
+        return False
+
+
+def resolve_state_path(state_path: Optional[str] = None) -> str:
+    """Pick the pump.fun seen-state file.
+
+    Priority: explicit state_path arg > RUGSCAN_PUMPFUN_STATE_FILE env var >
+    /tmp on Vercel (VERCEL env set) or when the default data/ location isn't writable >
+    the default data/pumpfun_seen.json.
+    """
+    if state_path and state_path not in (DEFAULT_STATE_PATH, _IMPORT_DEFAULT_STATE_PATH):
+        return state_path
+    env_path = os.environ.get(STATE_FILE_ENV, "").strip()
+    if env_path:
+        return env_path
+    if os.environ.get("VERCEL"):
+        return TMP_STATE_PATH
+    if not _dir_writable(os.path.dirname(DEFAULT_STATE_PATH)):
+        return TMP_STATE_PATH
+    return DEFAULT_STATE_PATH
+
+
+def _read_state_file(path: str) -> Optional[dict[str, Any]]:
+    try:
+        if path and os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 data.setdefault("seen_mints", [])
@@ -57,19 +104,69 @@ def _load_state(state_path: str = DEFAULT_STATE_PATH) -> dict[str, Any]:
                 return data
     except Exception:
         pass
-    return {"seen_mints": [], "recent_items": []}
+    return None
 
 
-def _save_state(state: dict[str, Any], state_path: str = DEFAULT_STATE_PATH) -> None:
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
+def _load_state(state_path: Optional[str] = DEFAULT_STATE_PATH) -> dict[str, Any]:
+    path = resolve_state_path(state_path)
+    candidates = [path]
+    redirected = _state_redirects.get(path)
+    if redirected and redirected not in candidates:
+        candidates.append(redirected)
+    if path == TMP_STATE_PATH and DEFAULT_STATE_PATH not in candidates:
+        # Seed from a bundled/previous data/ state if one is readable (read-only is fine).
+        candidates.append(DEFAULT_STATE_PATH)
+    for cand in candidates:
+        data = _read_state_file(cand)
+        if data is not None:
+            return data
+    mem = _memory_states.get(path)
+    if mem is not None:
+        return json.loads(json.dumps(mem))
+    return _empty_state()
+
+
+def _write_state_file(state: dict[str, Any], path: str) -> None:
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, path)
+
+
+def _save_state(state: dict[str, Any], state_path: Optional[str] = DEFAULT_STATE_PATH) -> bool:
+    """Persist state. Never raises on a read-only / unwritable filesystem.
+
+    Tries the resolved path, then /tmp, then keeps the state in memory only.
+    Returns True if the state was written to disk.
+    """
     if len(state.get("seen_mints", [])) > MAX_SEEN_MINTS:
         state["seen_mints"] = state["seen_mints"][-MAX_SEEN_MINTS:]
     if len(state.get("recent_items", [])) > MAX_RECENT_ITEMS:
         state["recent_items"] = state["recent_items"][:MAX_RECENT_ITEMS]
-    tmp_path = state_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, state_path)
+
+    path = resolve_state_path(state_path)
+    targets = [path]
+    redirected = _state_redirects.get(path)
+    if redirected and redirected not in targets:
+        targets.append(redirected)
+    if TMP_STATE_PATH not in targets:
+        targets.append(TMP_STATE_PATH)
+
+    for target in targets:
+        try:
+            _write_state_file(state, target)
+            if target != path:
+                _state_redirects[path] = target
+            _memory_states[path] = json.loads(json.dumps(state))
+            return True
+        except (OSError, ValueError):
+            continue
+
+    _memory_states[path] = json.loads(json.dumps(state))
+    return False
 
 
 def discover_via_helius(max_candidates: int = 30) -> list[dict[str, Any]]:
@@ -196,7 +293,7 @@ def discover_pumpfun_mints(max_candidates: int = 25) -> list[dict[str, Any]]:
 def refresh_pumpfun_feed(
     limit: int = 5,
     *,
-    state_path: str = DEFAULT_STATE_PATH,
+    state_path: Optional[str] = DEFAULT_STATE_PATH,
     discover_fn: Optional[Callable[[int], list[dict[str, Any]]]] = None,
     scan_fn: Optional[Callable[..., TokenSafetyReport]] = None,
     record_to_memory: bool = True,
@@ -269,7 +366,7 @@ def get_recent_pumpfun_items(
     limit: int = 5,
     refresh: bool = False,
     *,
-    state_path: str = DEFAULT_STATE_PATH,
+    state_path: Optional[str] = DEFAULT_STATE_PATH,
     discover_fn: Optional[Callable[[int], list[dict[str, Any]]]] = None,
     scan_fn: Optional[Callable[..., TokenSafetyReport]] = None,
     record_to_memory: bool = True,
