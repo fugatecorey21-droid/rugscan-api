@@ -556,3 +556,131 @@ def test_pumpfun_recent_refresh_endpoint_on_vercel_readonly(monkeypatch, tmp_pat
         ro_dir.chmod(0o755)
         pumpfun_feed._memory_states.clear()
         pumpfun_feed._state_redirects.clear()
+
+
+# ---- Log redaction: Helius api-key must never appear in log output ----
+
+def _capture_logs():
+    import io
+    import logging
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    root = logging.getLogger()
+    root.addHandler(handler)
+    return buf, handler, root
+
+
+def test_api_key_redacted_in_logs():
+    import logging
+    import httpx
+
+    fake = "TESTONLY_fake_key_abc123"
+    scanner.configure_safe_logging()
+    buf, handler, root = _capture_logs()
+    prev_root = root.level
+    httpx_logger = logging.getLogger("httpx")
+    prev_httpx = httpx_logger.level
+    root.setLevel(logging.DEBUG)
+    httpx_logger.setLevel(logging.INFO)  # force the request-URL log line on
+    try:
+        httpx_logger.info(
+            'HTTP Request: %s %s "%s %d %s"',
+            "POST", httpx.URL(f"https://mainnet.helius-rpc.com/?api-key={fake}"), "HTTP/1.1", 200, "OK",
+        )
+        logging.getLogger("rugscan.test").warning("upstream failed: https://api.helius.xyz/v0/transactions?api-key=%s&x=1", fake)
+        logging.getLogger("rugscan.test").error("GET https://x/?API-KEY=" + fake)
+        try:
+            raise RuntimeError(f"boom https://mainnet.helius-rpc.com/?api-key={fake}")
+        except RuntimeError:
+            logging.getLogger("rugscan.test").exception("rpc error")
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(prev_root)
+        httpx_logger.setLevel(prev_httpx)
+    out = buf.getvalue()
+    assert fake not in out
+    assert "api-key=[REDACTED]" in out
+    assert "API-KEY=[REDACTED]" in out
+    assert "Logging error" not in out
+
+
+def test_httpx_loggers_silenced_to_warning():
+    import logging
+    scanner.configure_safe_logging()
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+
+def test_redact_api_keys_helper():
+    assert scanner.redact_api_keys("https://a/?api-key=SECRET&b=2") == "https://a/?api-key=[REDACTED]&b=2"
+    assert scanner.redact_api_keys("no key here") == "no key here"
+
+
+# ---- Market cap: ignore mispriced token/token pairs; decimals-aware supply fallback ----
+
+BONK_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+PUMP_MINT = "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn"
+
+
+def _pair(base, quote, price, mcap, liq, fdv=None):
+    return {
+        "chainId": "solana",
+        "baseToken": {"address": base, "symbol": "B"},
+        "quoteToken": {"address": quote, "symbol": "Q"},
+        "priceUsd": str(price),
+        "marketCap": mcap,
+        "fdv": fdv if fdv is not None else mcap,
+        "liquidity": {"usd": liq},
+    }
+
+
+def test_market_cap_ignores_mispriced_top_liquidity_pair():
+    raw = _make_clean_raw(BONK_MINT)
+    raw["pairs"] = [
+        # Most-liquid pair is BONK/PUMP, which DexScreener misprices ~4,950x
+        _pair(BONK_MINT, PUMP_MINT, 0.009396, 826_875_816_182, 12_661_781),
+        _pair(BONK_MINT, scanner.SOL_MINT, 0.000001895, 166_790_345, 201_095),
+        _pair(BONK_MINT, scanner.USDC_MINT, 0.000001908, 167_951_766, 140_728),
+        _pair(BONK_MINT, scanner.SOL_MINT, 0.000001896, 166_894_347, 78_652),
+    ]
+    report = scanner.analyze_raw_data(raw)
+    assert report.market_cap_usd is not None
+    assert 1.5e8 < report.market_cap_usd < 1.8e8
+    assert report.price_usd is not None and report.price_usd < 0.00001
+    # Liquidity still sums across all pairs
+    assert report.liquidity_usd == round(12_661_781 + 201_095 + 140_728 + 78_652, 2)
+
+
+def test_market_cap_median_drops_outliers_without_reliable_quotes():
+    other_a = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"
+    other_b = "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL"
+    pairs = [
+        _pair(VALID_MEME_MINT, other_a, 0.02, 2_000_000, 900_000),
+        _pair(VALID_MEME_MINT, other_b, 0.021, 2_100_000, 50_000),
+        _pair(VALID_MEME_MINT, other_a, 90.0, 9_000_000_000, 10_000),
+    ]
+    price, mcap = scanner.resolve_price_and_market_cap(pairs, None, VALID_MEME_MINT)
+    assert mcap == 2_000_000 or mcap == 2_050_000
+    assert price is not None and price < 1
+
+
+def test_market_cap_supply_decimals_fallback_bonk_like():
+    # BONK-like: 5 decimals, raw supply ~8.799e18, price ~$0.0000019 -> ~ $167M (not ~1e13)
+    rc = {
+        "price": 0.0000019,
+        "token": {"supply": 8_799_424_770_241_471_741, "decimals": 5},
+        "totalMarketLiquidity": 1000,
+    }
+    mc = scanner.supply_based_market_cap(rc)
+    assert mc is not None and 1.6e8 < mc < 1.75e8
+
+    raw = _make_clean_raw(BONK_MINT)
+    raw["pairs"] = []
+    raw["rc"].update(rc)
+    report = scanner.analyze_raw_data(raw)
+    assert report.market_cap_usd is not None and 1.6e8 < report.market_cap_usd < 1.75e8
+
+
+def test_market_cap_normal_single_pair_unchanged():
+    report = scanner.analyze_raw_data(_make_clean_raw())
+    assert report.market_cap_usd == 1500000.0

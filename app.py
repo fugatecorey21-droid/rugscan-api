@@ -1,6 +1,7 @@
 """FastAPI REST API for RugScan Solana Token Safety & pump.fun Launch Feed."""
 from __future__ import annotations
 
+import logging
 import os
 import time
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -10,6 +11,11 @@ import memory_bridge
 import pumpfun_feed
 import ratelimit
 import scanner
+
+# Keep outbound request URLs (which carry ?api-key= for Helius) out of runtime logs.
+scanner.configure_safe_logging()
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 from models import (
     HealthResponse,
     MemorySearchResponse,

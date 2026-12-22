@@ -32,6 +32,106 @@ from models import (
     TokenSafetyReport,
 )
 
+# --- Log hygiene: never let a Helius ?api-key=... query value reach any log output ---
+import logging
+
+_API_KEY_QS_RE = re.compile(r"(api[-_]key=)[^&\s\"'<>]+", re.IGNORECASE)
+
+
+def redact_api_keys(text: str) -> str:
+    return _API_KEY_QS_RE.sub(r"\1[REDACTED]", text)
+
+
+def _redact_log_value(v: Any) -> Any:
+    if isinstance(v, str):
+        return redact_api_keys(v) if "key=" in v.lower() else v
+    if isinstance(v, (int, float, bool)) or v is None:
+        return v
+    try:
+        s = str(v)  # e.g. httpx.URL objects
+    except Exception:
+        return v
+    return redact_api_keys(s) if "key=" in s.lower() else v
+
+
+class ApiKeyRedactionFilter(logging.Filter):
+    """Rewrites log records so api-key=<value> becomes api-key=[REDACTED]."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            merged: Optional[str] = None
+            if record.args:
+                try:
+                    merged = record.getMessage()
+                except Exception:
+                    merged = None
+            if merged is not None:
+                # Collapse msg + args first so a redacted %s placeholder can't break formatting.
+                record.msg = merged
+                record.args = None
+            else:
+                record.msg = _redact_log_value(record.msg)
+                if record.args:
+                    if isinstance(record.args, dict):
+                        record.args = {k: _redact_log_value(v) for k, v in record.args.items()}
+                    elif isinstance(record.args, tuple):
+                        record.args = tuple(_redact_log_value(a) for a in record.args)
+                    else:
+                        record.args = _redact_log_value(record.args)
+            if isinstance(record.msg, str):
+                record.msg = redact_api_keys(record.msg)
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            if record.exc_text:
+                record.exc_text = redact_api_keys(record.exc_text)
+            if record.stack_info:
+                record.stack_info = redact_api_keys(record.stack_info)
+        except Exception:
+            pass
+        return True
+
+
+_SAFE_LOGGING_DONE = False
+
+
+def configure_safe_logging() -> None:
+    """Silence httpx/httpcore request-URL INFO logs and redact api-key values on all log output."""
+    global _SAFE_LOGGING_DONE
+    if _SAFE_LOGGING_DONE:
+        return
+    _SAFE_LOGGING_DONE = True
+    for name in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection", "httpcore.proxy", "httpcore.socks"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+    # Global record factory: runs for every LogRecord before any handler (including handlers
+    # added later by the hosting platform) sees it.
+    old_factory = logging.getLogRecordFactory()
+    if not getattr(old_factory, "_rugscan_redacts", False):
+        flt = ApiKeyRedactionFilter()
+
+        def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+            record = old_factory(*args, **kwargs)
+            flt.filter(record)
+            return record
+
+        factory._rugscan_redacts = True  # type: ignore[attr-defined]
+        logging.setLogRecordFactory(factory)
+
+    # Also attach a filter to existing loggers/handlers as a second line of defense.
+    f = ApiKeyRedactionFilter()
+    root = logging.getLogger()
+    root.addFilter(f)
+    for h in list(root.handlers):
+        h.addFilter(f)
+    for name in ("httpx", "httpcore", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = logging.getLogger(name)
+        lg.addFilter(f)
+        for h in list(lg.handlers):
+            h.addFilter(f)
+
+
+configure_safe_logging()
+
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 MINT_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])")
 
@@ -430,6 +530,107 @@ def analyze_token_2022_extensions(
     return flags, traps, prog
 
 
+# Quote assets whose USD pricing on DexScreener is reliable.
+SOL_MINT = "So11111111111111111111111111111111111111112"
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+RELIABLE_QUOTE_MINTS = frozenset({SOL_MINT, USDC_MINT, USDT_MINT})
+
+
+def _to_float(x: Any) -> Optional[float]:
+    try:
+        if x is None:
+            return None
+        v = float(x)
+        return v if v == v else None  # drop NaN
+    except Exception:
+        return None
+
+
+def _median(vals: list[float]) -> Optional[float]:
+    vals = sorted(vals)
+    n = len(vals)
+    if n == 0:
+        return None
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def supply_based_market_cap(rc: Optional[dict[str, Any]]) -> Optional[float]:
+    """Market cap from RugCheck price x on-chain supply, converting raw supply by token decimals.
+
+    RugCheck's token.supply is the raw integer amount (e.g. BONK has 5 decimals), so it must be
+    divided by 10**decimals before multiplying by the USD price.
+    """
+    if not rc:
+        return None
+    price = _to_float(rc.get("price"))
+    token = rc.get("token") or {}
+    supply = _to_float(token.get("supply"))
+    decimals = token.get("decimals")
+    if price is None or price <= 0 or supply is None or supply <= 0 or decimals is None:
+        return None
+    try:
+        d = int(decimals)
+    except Exception:
+        return None
+    if d < 0 or d > 18:
+        return None
+    return price * supply / (10 ** d)
+
+
+def resolve_price_and_market_cap(
+    pairs: list[dict[str, Any]],
+    rc: Optional[dict[str, Any]] = None,
+    mint: Optional[str] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    """Pick a trustworthy USD price and market cap across DexScreener pairs.
+
+    DexScreener can mis-price token/token pairs (e.g. BONK/PUMP, BONK/JUP reported ~4,950x the real
+    USD price), and such a pair can be the most liquid one. So:
+    1. Prefer pairs quoted in SOL/USDC/USDT (reliable USD pricing) and take the median.
+    2. Otherwise take the median across all pairs that contain this mint, dropping outliers that are
+       more than 5x away from the median.
+    3. Otherwise fall back to RugCheck price x supply / 10**decimals.
+    """
+    pairs = pairs or []
+
+    def pair_values(p: dict[str, Any]) -> tuple[Optional[float], Optional[float]]:
+        price = _to_float(p.get("priceUsd"))
+        mc = _to_float(p.get("marketCap"))
+        if mc is None:
+            mc = _to_float(p.get("fdv"))
+        base_is_mint = mint is None or (p.get("baseToken") or {}).get("address") in (None, mint)
+        if not base_is_mint:
+            # Our mint is the quote side: priceUsd/marketCap describe the other token.
+            price, mc = None, None
+        return (price if price and price > 0 else None, mc if mc and mc > 0 else None)
+
+    reliable = [p for p in pairs if (p.get("quoteToken") or {}).get("address") in RELIABLE_QUOTE_MINTS]
+    for group in (reliable, pairs):
+        prices = [v[0] for v in map(pair_values, group) if v[0] is not None]
+        mcaps = [v[1] for v in map(pair_values, group) if v[1] is not None]
+        if group is pairs and len(prices) + len(mcaps) > 0:
+            # Drop outliers relative to the median when no reliable-quote pairs exist.
+            mp, mm = _median(prices), _median(mcaps)
+            if mp:
+                prices = [x for x in prices if mp / 5.0 <= x <= mp * 5.0]
+            if mm:
+                mcaps = [x for x in mcaps if mm / 5.0 <= x <= mm * 5.0]
+        price = _median(prices)
+        mcap = _median(mcaps)
+        if price is not None or mcap is not None:
+            rc_mc = supply_based_market_cap(rc)
+            if mcap is None:
+                mcap = rc_mc
+            if price is None and rc:
+                price = _to_float(rc.get("price"))
+            return price, mcap
+
+    rc_price = _to_float((rc or {}).get("price"))
+    return (rc_price if rc_price and rc_price > 0 else None), supply_based_market_cap(rc)
+
+
 def _money(x: Optional[float]) -> str:
     if x is None:
         return "n/a"
@@ -498,17 +699,13 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
 
     if pair:
         liq = float(sum(((p.get("liquidity") or {}).get("usd") or 0) for p in pairs))
-        raw_mcap = pair.get("marketCap") or pair.get("fdv")
-        mcap = float(raw_mcap) if raw_mcap is not None else None
-        try:
-            price_usd = float(pair["priceUsd"]) if pair.get("priceUsd") is not None else None
-        except Exception:
-            price_usd = None
+        price_usd, mcap = resolve_price_and_market_cap(pairs, rc, mint)
         created = [p.get("pairCreatedAt") for p in pairs if p.get("pairCreatedAt")]
         if created:
             age_sec = max(0.0, time.time() - min(created) / 1000.0)
     elif rc and rc.get("totalMarketLiquidity") is not None:
         liq = float(rc["totalMarketLiquidity"])
+        price_usd, mcap = resolve_price_and_market_cap([], rc, mint)
 
     # Whitelist / established check
     is_major = mint in MAJORS
