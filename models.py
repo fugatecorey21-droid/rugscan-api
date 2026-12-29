@@ -59,6 +59,15 @@ class TokenSafetyReport(BaseModel):
     scanned_at_utc: str
     sources: list[str] = Field(default_factory=list)
     cached: bool = False
+    # Added fields; existing fields above are unchanged.
+    liquidity_scope: Optional[str] = Field(default=None, description="all_base_pools = total across this token's Solana base-token pools")
+    pool_count: Optional[int] = None
+    main_pair_address: Optional[str] = None
+    main_dex: Optional[str] = None
+    main_pair_liquidity_usd: Optional[float] = None
+    volume_24h_usd: Optional[float] = Field(default=None, description="24h volume total across this token's Solana base-token pools")
+    main_pair_volume_24h_usd: Optional[float] = None
+    excluded_holder_accounts: Optional[int] = Field(default=None, description="Top-holder accounts excluded as pools, curves, burns or program accounts")
     disclaimer: str = (
         "Risk check only, not financial advice. A LOW verdict means no listed red flags were found, "
         "not that a token is safe. Always DYOR."

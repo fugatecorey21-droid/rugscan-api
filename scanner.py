@@ -594,6 +594,12 @@ def resolve_price_and_market_cap(
     3. Otherwise fall back to RugCheck price x supply / 10**decimals.
     """
     pairs = pairs or []
+    if mint is not None:
+        pairs = [
+            p for p in pairs
+            if (p.get("baseToken") or {}).get("address") in (mint, None)
+        ]
+    pairs = _pricing_pairs(pairs)
 
     def pair_values(p: dict[str, Any]) -> tuple[Optional[float], Optional[float]]:
         price = _to_float(p.get("priceUsd"))
@@ -641,6 +647,169 @@ def _money(x: Optional[float]) -> str:
     return f"${v:.2f}"
 
 
+_SYSTEM_PROGRAM = "11111111111111111111111111111111"
+_BURN_ADDRESSES = {"1nc1nerator11111111111111111111111111111111", _SYSTEM_PROGRAM}
+
+
+def _pair_liq(p: dict[str, Any]) -> float:
+    return _to_float((p.get("liquidity") or {}).get("usd")) or 0.0
+
+
+def _pair_vol(p: dict[str, Any]) -> float:
+    return _to_float((p.get("volume") or {}).get("h24")) or 0.0
+
+
+def select_pairs(mint: str, raw_pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Solana pairs where this mint is the base token, highest USD liquidity first.
+
+    If every pool is nearly empty (< $1,000) but another pair (usually a launchpad bonding
+    curve, which DexScreener reports without liquidity) trades far more, use that active pair.
+    """
+    pairs = [
+        p for p in (raw_pairs or [])
+        if isinstance(p, dict) and p.get("chainId", "solana") == "solana"
+        and (p.get("baseToken") or {}).get("address") in (mint, None)
+    ]
+    pairs.sort(key=lambda p: (_pair_liq(p), _pair_vol(p)), reverse=True)
+    if len(pairs) > 1 and _pair_liq(pairs[0]) < 1000:
+        best = max(pairs, key=_pair_vol)
+        price = _to_float(best.get("priceUsd")) or 0.0
+        if best is not pairs[0] and _pair_vol(best) >= 5 * max(_pair_vol(pairs[0]), 1.0) and price > 0:
+            pairs.remove(best)
+            pairs.insert(0, best)
+    return pairs
+
+
+def _pricing_pairs(pairs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep nearly empty pools from setting the price or market cap when an active market exists."""
+    if len(pairs) <= 1:
+        return list(pairs)
+    max_liq = max(_pair_liq(p) for p in pairs)
+    if max_liq >= 1000:
+        active = [p for p in pairs if _pair_liq(p) >= 1000]
+        # Preserve pairs from sources that omit liquidity entirely, unless they are known dust.
+        return active
+    top_pool = max(pairs, key=lambda p: (_pair_liq(p), _pair_vol(p)))
+    best = max(pairs, key=_pair_vol)
+    if (
+        best is not top_pool
+        and _pair_vol(best) >= 5 * max(_pair_vol(top_pool), 1.0)
+        and (_to_float(best.get("priceUsd")) or 0.0) > 0
+    ):
+        price = _to_float(best.get("priceUsd")) or 0.0
+        active = [best]
+        for p in pairs:
+            if p is best:
+                continue
+            other = _to_float(p.get("priceUsd")) or 0.0
+            if _pair_vol(p) >= _pair_vol(best) / 5.0 and other > 0 and price / 5.0 <= other <= price * 5.0:
+                active.append(p)
+        return active
+    return list(pairs)
+
+
+def _pool_exclusion_set(rc: Optional[dict[str, Any]]) -> set[str]:
+    """Pool vaults, vault authorities, bonding curves, lockers and burn addresses.
+
+    Other labelled accounts previously excluded by the API (e.g. exchanges) stay excluded.
+    The creator wallet is a real holder and is counted.
+    """
+    ex = set(_BURN_ADDRESSES)
+    if not rc:
+        return ex
+    known = rc.get("knownAccounts") or {}
+    for addr, info in known.items():
+        typ = str(info.get("type") or "").upper() if isinstance(info, dict) else ""
+        if typ == "CREATOR":
+            continue
+        ex.add(addr)
+    creator = rc.get("creator")
+    if isinstance(creator, str) and creator not in _BURN_ADDRESSES:
+        info = known.get(creator)
+        typ = str(info.get("type") or "").upper() if isinstance(info, dict) else ""
+        if typ not in ("AMM", "LOCKER", "POOL"):
+            ex.discard(creator)
+    for m in rc.get("markets") or []:
+        if not isinstance(m, dict):
+            continue
+        for k in ("pubkey", "liquidityA", "liquidityB"):
+            if isinstance(m.get(k), str):
+                ex.add(m[k])
+        for k in ("liquidityAAccount", "liquidityBAccount"):
+            acc = m.get(k)
+            if isinstance(acc, dict) and isinstance(acc.get("owner"), str):
+                ex.add(acc["owner"])  # vault authority, e.g. Meteora DAMM v2
+    return ex
+
+
+def _multi_accounts(addresses: list[str], encoding: str) -> Optional[list[Any]]:
+    params = [addresses, {"encoding": encoding}]
+    res = _helius_rpc("getMultipleAccounts", params, timeout=4.0)
+    if isinstance(res, dict) and isinstance(res.get("value"), list):
+        return res["value"]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts", "params": params}
+    with httpx.Client(timeout=4.0, headers=UA) as client:
+        for url in PUBLIC_RPCS:
+            try:
+                vals = (client.post(url, json=body).json().get("result") or {}).get("value")
+                if isinstance(vals, list):
+                    return vals
+            except Exception:
+                continue
+    return None
+
+
+def classify_holder_owners(holders: list[dict[str, Any]]) -> tuple[Optional[dict[str, str]], dict[str, str]]:
+    """Classify holder owners as ordinary wallets or program-owned accounts. Returns (kinds or None, account->owner)."""
+    acct_owner: dict[str, str] = {}
+    holders = [h for h in (holders or [])[:20] if isinstance(h, dict)]
+    missing = [h["address"] for h in holders if not h.get("owner") and isinstance(h.get("address"), str)]
+    if missing:
+        vals = _multi_accounts(missing, "jsonParsed")
+        if vals is None:
+            return None, acct_owner
+        for addr, v in zip(missing, vals):
+            try:
+                acct_owner[addr] = v["data"]["parsed"]["info"]["owner"]
+            except Exception:
+                pass
+    owners = list(dict.fromkeys(
+        o for o in (h.get("owner") or acct_owner.get(h.get("address")) for h in holders) if isinstance(o, str) and o
+    ))
+    if not owners:
+        return {}, acct_owner
+    vals = _multi_accounts(owners, "base64")
+    if vals is None:
+        return None, acct_owner
+    kinds = {}
+    for o, v in zip(owners, vals):
+        program = v is not None and (v.get("owner") != _SYSTEM_PROGRAM or v.get("executable"))
+        kinds[o] = "program" if program else "wallet"
+    return kinds, acct_owner
+
+
+def filter_holders(
+    holders: list[dict[str, Any]],
+    excluded: set[str],
+    kinds: Optional[dict[str, str]] = None,
+    acct_owner: Optional[dict[str, str]] = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    kept, removed = [], []
+    for h in holders or []:
+        addr = h.get("address")
+        owner = h.get("owner") or (acct_owner or {}).get(addr)
+        if (
+            addr in excluded
+            or (owner and owner in excluded)
+            or (owner and (kinds or {}).get(owner) == "program")
+        ):
+            removed.append(h)
+        else:
+            kept.append(h)
+    kept.sort(key=lambda h: float(h.get("pct") or 0), reverse=True)
+    return kept, removed
+
+
 def compute_risk_score(
     flags: list[RiskFlag],
     traps: list[Token2022Trap],
@@ -672,7 +841,8 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
     """Pure analysis function (deterministic, unit-testable without network)."""
     mint = data["mint"]
     rc = data.get("rc")
-    pairs = data.get("pairs") or []
+    raw_pairs = data.get("pairs") or []
+    pairs = select_pairs(mint, raw_pairs)
     hel = data.get("helius")
     t22 = data.get("t22")
     errors = data.get("errors") or []
@@ -813,26 +983,18 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
                 message="Concentrated-liquidity pools: LP lock cannot be verified",
             ))
 
-    # Holders
+    # Holders: exclude pools, vault authorities, bonding curves, lockers, burns and program accounts.
     tops_raw: list[dict[str, Any]] = []
+    excluded_holders: list[dict[str, Any]] = []
+    src_holders: list[dict[str, Any]] = []
     if rc and rc.get("topHolders"):
-        known = set((rc.get("knownAccounts") or {}).keys())
-        pool_accts: set[str] = set()
-        for m in rc.get("markets") or []:
-            for k in ("liquidityA", "liquidityB", "pubkey"):
-                if m.get(k):
-                    pool_accts.add(m[k])
-        for h in rc["topHolders"]:
-            if (
-                h.get("address") in known
-                or h.get("owner") in known
-                or h.get("address") in pool_accts
-                or h.get("owner") in pool_accts
-            ):
-                continue
-            tops_raw.append(h)
+        src_holders = rc["topHolders"]
     elif hel and hel.get("topHolders"):
-        tops_raw = hel["topHolders"]
+        src_holders = hel["topHolders"]
+    if src_holders:
+        tops_raw, excluded_holders = filter_holders(
+            src_holders, _pool_exclusion_set(rc), data.get("owner_kinds"), data.get("acct_owner")
+        )
 
     top1_pct: Optional[float] = None
     top10_pct: Optional[float] = None
@@ -855,11 +1017,20 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
                 flags.append(RiskFlag(level="HIGH", category="holders", message=f"Top 10 holders own {top10_pct:.0f}% of supply"))
             elif top10_pct > 40:
                 flags.append(RiskFlag(level="MED", category="holders", message=f"Top 10 holders own {top10_pct:.0f}% of supply"))
+    elif src_holders and excluded_holders:
+        top1_pct = 0.0
+        top10_pct = 0.0
     else:
         flags.append(RiskFlag(
             level="INFO" if established else "MED",
             category="holders",
             message="Holder distribution unavailable",
+        ))
+    if src_holders and "owner_kinds" in data and data.get("owner_kinds") is None and not established:
+        flags.append(RiskFlag(
+            level="INFO",
+            category="data",
+            message="On-chain check of holder owners was unavailable; only known pool accounts were excluded",
         ))
 
     if rc:
@@ -992,6 +1163,16 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
         scanned_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         sources=sources,
         cached=cached,
+        liquidity_scope=(
+            "all_base_pools" if pair else ("rugcheck_total" if liq is not None else None)
+        ),
+        pool_count=len(pairs),
+        main_pair_address=pair.get("pairAddress") if pair else None,
+        main_dex=pair.get("dexId") if pair else None,
+        main_pair_liquidity_usd=_to_float((pair.get("liquidity") or {}).get("usd")) if pair else None,
+        volume_24h_usd=round(sum(_pair_vol(x) for x in pairs), 2) if pairs else None,
+        main_pair_volume_24h_usd=_to_float((pair.get("volume") or {}).get("h24")) if pair else None,
+        excluded_holder_accounts=len(excluded_holders),
     )
 
 
@@ -1010,11 +1191,12 @@ def fetch_raw_token_data(mint: str) -> dict[str, Any]:
 
     try:
         dx = _http_get_json(DEXSCREENER_URL.format(mint)) or {}
-        pairs = [
+        strict = [
             p for p in (dx.get("pairs") or [])
-            if p.get("chainId") == "solana" and (p.get("baseToken") or {}).get("address") == mint
+            if isinstance(p, dict) and p.get("chainId") == "solana"
+            and (p.get("baseToken") or {}).get("address") == mint
         ]
-        pairs.sort(key=lambda p: ((p.get("liquidity") or {}).get("usd") or 0), reverse=True)
+        pairs = select_pairs(mint, strict)
         data["pairs"] = pairs
         if pairs:
             data["sources"].append("dexscreener")
@@ -1038,6 +1220,15 @@ def fetch_raw_token_data(mint: str) -> dict[str, Any]:
                 data["sources"].append("helius_rpc")
         except Exception:
             data["helius"] = None
+
+    rc_data = data.get("rc") or {}
+    hel_data = data.get("helius") or {}
+    holders = rc_data.get("topHolders") or hel_data.get("topHolders") or []
+    if holders:
+        try:
+            data["owner_kinds"], data["acct_owner"] = classify_holder_owners(holders)
+        except Exception:
+            data["owner_kinds"], data["acct_owner"] = None, {}
 
     return data
 
