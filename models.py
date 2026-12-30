@@ -68,6 +68,12 @@ class TokenSafetyReport(BaseModel):
     volume_24h_usd: Optional[float] = Field(default=None, description="24h volume total across this token's Solana base-token pools")
     main_pair_volume_24h_usd: Optional[float] = None
     excluded_holder_accounts: Optional[int] = Field(default=None, description="Top-holder accounts excluded as pools, curves, burns or program accounts")
+    lp_unverified_liquidity_usd: Optional[float] = Field(
+        default=None, description="Liquidity in concentrated pools whose lock status is not verified"
+    )
+    lp_lock_note: Optional[str] = Field(
+        default=None, description="Note about liquidity in concentrated pools with unverified locks"
+    )
     disclaimer: str = (
         "Risk check only, not financial advice. A LOW verdict means no listed red flags were found, "
         "not that a token is safe. Always DYOR."

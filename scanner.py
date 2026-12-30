@@ -954,6 +954,8 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
 
     # LP lock
     lp_locked_pct: Optional[float] = None
+    lp_unverified_liquidity_usd: Optional[float] = None
+    lp_lock_note: Optional[str] = None
     if rc and rc.get("markets"):
         tot = 0.0
         lk = 0.0
@@ -970,6 +972,12 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
                 conc += usd
         if lpsup and tot > 0:
             lp_locked_pct = round(100.0 * lk / tot, 2)
+            if conc > 0:
+                lp_unverified_liquidity_usd = round(conc, 2)
+                lp_lock_note = (
+                    f"LP locked percentage covers LP-token pools only. "
+                    f"Additional {_money(conc)} in concentrated pools: lock not verified"
+                )
             if lp_locked_pct < 20 and not established and tot > 0.3 * (tot + conc):
                 flags.append(RiskFlag(
                     level="MED" if lp_locked_pct >= 5 else "HIGH",
@@ -977,6 +985,8 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
                     message=f"Only {lp_locked_pct:.0f}% of LP is locked/burned - liquidity can be pulled",
                 ))
         elif conc > 0:
+            lp_unverified_liquidity_usd = round(conc, 2)
+            lp_lock_note = f"{_money(conc)} in concentrated pools: lock not verified"
             flags.append(RiskFlag(
                 level="INFO",
                 category="liquidity",
@@ -1125,13 +1135,48 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
         dedup_flags, traps, has_data=has_data, data_gap=data_gap, established=established
     )
 
+    # A report that lists warnings must never return LOW.
+    warnings = [f for f in dedup_flags if f.level in ("HIGH", "MED")]
+    warnings.sort(key=lambda f: 0 if f.level == "HIGH" else 1)
+    if risk_level == "LOW" and warnings:
+        risk_level = "HIGH" if warnings[0].level == "HIGH" else "MEDIUM"
+
+    # Prioritize the most serious reasons in the verdict without changing risk levels
+    # or the existing order of the flags array.
+    priority: list[str] = []
+    if not (established or is_major):
+        main_liq = _to_float((pair.get("liquidity") or {}).get("usd")) if pair else None
+        on_curve = bool(pair) and pair.get("dexId") in (
+            "pumpfun", "meteoradbc", "launchlab", "raydium-launchlab", "boop", "moonshot"
+        ) and len(pairs) == 1
+        curve_like = bool(pair) and pair.get("dexId") in (
+            "pumpfun", "meteoradbc", "launchlab", "raydium-launchlab", "boop", "moonshot"
+        )
+        if pair and not on_curve and not (curve_like and main_liq is None) and liq is not None and liq < 1000:
+            priority.extend(
+                f.message for f in warnings
+                if f.category == "liquidity" and f.message.startswith("Liquidity is only ")
+            )
+        insider_count = (rc.get("graphInsidersDetected") or 0) if rc else 0
+        if insider_count >= 20 and (age_sec is None or age_sec < 7 * 86400):
+            priority.extend(
+                f.message for f in warnings
+                if f.category == "holders" and "insider-linked wallets detected" in f.message
+            )
+
+    def verdict_reasons(level: str) -> list[str]:
+        reasons = [f.message for f in dedup_flags if f.level == level]
+        # The API classifies both priority warnings above as HIGH.
+        ordered = [r for r in priority if r in reasons]
+        return list(dict.fromkeys(ordered + reasons))[:2]
+
     if risk_level == "UNKNOWN":
         verdict = "UNKNOWN — no on-chain or market data found for this mint"
     elif risk_level == "HIGH":
-        top_reasons = [f.message for f in dedup_flags if f.level == "HIGH"][:2]
+        top_reasons = verdict_reasons("HIGH")
         verdict = "HIGH RISK — " + "; ".join(top_reasons)
     elif risk_level == "MEDIUM":
-        top_reasons = [f.message for f in dedup_flags if f.level == "MED"][:2]
+        top_reasons = verdict_reasons("MED")
         verdict = "MEDIUM RISK — " + ("; ".join(top_reasons) if top_reasons else "partial data gap")
     else:
         verdict = "LOW RISK — no listed red flags detected"
@@ -1173,6 +1218,8 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
         volume_24h_usd=round(sum(_pair_vol(x) for x in pairs), 2) if pairs else None,
         main_pair_volume_24h_usd=_to_float((pair.get("volume") or {}).get("h24")) if pair else None,
         excluded_holder_accounts=len(excluded_holders),
+        lp_unverified_liquidity_usd=lp_unverified_liquidity_usd,
+        lp_lock_note=lp_lock_note,
     )
 
 
