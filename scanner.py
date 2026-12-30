@@ -837,12 +837,117 @@ def compute_risk_score(
     return score, "LOW"
 
 
+def correct_outlier_liquidity(mint, pairs, rc=None):
+    """Correct USD liquidity when DexScreener reports an extreme outlier price for a pool.
+    Returns copies only when a correction is needed; cached input is never mutated."""
+    import math
+
+    def num(x):
+        try:
+            v = float(x)
+            return v if math.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+
+    def med(xs):
+        xs = sorted(xs)
+        n = len(xs)
+        if not n:
+            return None
+        return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+    if len(pairs) < 2:
+        return pairs, []
+
+    reliable = []
+    all_prices = []
+    for p in pairs:
+        price = num(p.get("priceUsd"))
+        liquidity = num((p.get("liquidity") or {}).get("usd")) or 0
+        if price and price > 0 and (p.get("baseToken") or {}).get("address") in (mint, None):
+            all_prices.append((price, liquidity))
+            if (p.get("quoteToken") or {}).get("address") in RELIABLE_QUOTE_MINTS:
+                if liquidity >= 100:
+                    reliable.append(price)
+
+    ref = None
+    rc_price = num((rc or {}).get("price"))
+    if len(reliable) >= 2:
+        center = med(reliable)
+        agreeing = [p for p in reliable if center / 2 <= p <= center * 2]
+        if len(agreeing) >= 2:
+            ref = med(agreeing)
+    if ref is None and rc_price and rc_price > 0:
+        agreeing = [p for p, liquidity in all_prices if liquidity >= 100 and rc_price / 2 <= p <= rc_price * 2]
+        if agreeing:
+            ref = med(agreeing + [rc_price])
+    if not ref:
+        return pairs, []
+
+    markets = {}
+    for m in (rc or {}).get("markets") or []:
+        if isinstance(m, dict) and m.get("pubkey"):
+            lp = m.get("lp") or {}
+            b, q = num(lp.get("baseUSD")), num(lp.get("quoteUSD"))
+            if b is not None and q is not None and b >= 0 and q >= 0 and b + q > 0:
+                markets[m["pubkey"]] = b + q
+
+    result = []
+    corrections = []
+    for p in pairs:
+        liquidity = p.get("liquidity") or {}
+        usd = num(liquidity.get("usd")) or 0
+        price = num(p.get("priceUsd"))
+        if not (usd > 0 and price and price > 5 * ref):
+            result.append(p)
+            continue
+
+        base = num(liquidity.get("base"))
+        quote = num(liquidity.get("quote"))
+        native = num(p.get("priceNative"))
+        estimate = None
+        if base is not None and quote is not None and base >= 0 and quote >= 0:
+            if quote == 0:
+                estimate = base * ref
+            elif native and native > 0:
+                estimate = base * ref + quote * (ref / native)
+            elif (p.get("quoteToken") or {}).get("address") in (USDC_MINT, USDT_MINT):
+                estimate = base * ref + quote
+
+        rc_usd = markets.get(p.get("pairAddress"))
+        check = estimate if estimate and estimate > 0 else rc_usd
+        if not check or usd <= 5 * check:
+            result.append(p)
+            continue
+
+        if rc_usd and rc_usd < usd and (not estimate or estimate / 5 <= rc_usd <= estimate * 5):
+            replacement = rc_usd
+            text = "Liquidity for a pool with an inconsistent DexScreener price was corrected using RugCheck"
+        else:
+            replacement = None
+            text = "Liquidity from a pool with an inconsistent DexScreener price was left out of the total"
+        fixed = dict(p)
+        fixed["liquidity"] = dict(liquidity)
+        fixed["liquidity"]["usd"] = replacement
+        result.append(fixed)
+        corrections.append(text)
+
+    if corrections:
+        original_result = result
+        result = select_pairs(mint, result)
+        if len(result) != len(pairs):
+            kept = {id(p) for p in result}
+            result.extend(p for p in original_result if id(p) not in kept)
+    return result, list(dict.fromkeys(corrections))
+
+
 def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyReport:
     """Pure analysis function (deterministic, unit-testable without network)."""
     mint = data["mint"]
     rc = data.get("rc")
     raw_pairs = data.get("pairs") or []
     pairs = select_pairs(mint, raw_pairs)
+    pairs, liquidity_corrections = correct_outlier_liquidity(mint, pairs, rc)
     hel = data.get("helius")
     t22 = data.get("t22")
     errors = data.get("errors") or []
@@ -1120,6 +1225,9 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
             message="No DEX pair found on DexScreener - not trading yet or still on a launchpad bonding curve",
         ))
 
+    if any(c.endswith("left out of the total") for c in liquidity_corrections) and not (established or is_major):
+        flags.append(RiskFlag(level="MED", category="liquidity", message="Some pool liquidity could not be verified"))
+
     # Deduplicate flags preserving order
     dedup_flags: list[RiskFlag] = []
     seen_msgs: set[tuple[str, str]] = set()
@@ -1134,6 +1242,9 @@ def analyze_raw_data(data: dict[str, Any], cached: bool = False) -> TokenSafetyR
     risk_score, risk_level = compute_risk_score(
         dedup_flags, traps, has_data=has_data, data_gap=data_gap, established=established
     )
+
+    for correction in liquidity_corrections:
+        dedup_flags.append(RiskFlag(level="INFO", category="liquidity", message=correction))
 
     # A report that lists warnings must never return LOW.
     warnings = [f for f in dedup_flags if f.level in ("HIGH", "MED")]
